@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Emotion Predictor — BiGRU Text Classifier</title>
+  <meta name="description" content="Interactive UI for the 6-class BiGRU Keras emotion prediction model.">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('emotion_ui_theme');
+        if (saved === 'dark' || saved === 'light') {
+          document.documentElement.setAttribute('data-theme', saved);
+        } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+          document.documentElement.setAttribute('data-theme', 'dark');
+        }
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+  <div class="ambient-glow" id="ambientGlow" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3a9 9 0 1 0 9 9"></path>
+            <path d="M16 3.8a9 9 0 0 1 4.2 4.2"></path>
+            <path d="M8.5 14.5c1 1.4 2.2 2 3.5 2s2.5-.6 3.5-2"></path>
+            <circle cx="9" cy="10" r="1" fill="currentColor" stroke="none"></circle>
+            <circle cx="15" cy="10" r="1" fill="currentColor" stroke="none"></circle>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>Emotion Predictor</h1>
+          <p class="subtitle">BiGRU · 6-Class Text Classifier</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span class="status-pill" id="statusPill" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="statusText">Checking model…</span>
+        </span>
+        <button type="button" class="btn btn-ghost" id="modelInfoBtn" aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"></circle>
+            <path d="M12 16v-4"></path>
+            <path d="M12 8h.01"></path>
+          </svg>
+          <span>Model Info</span>
+        </button>
+        <button type="button" class="icon-btn" id="themeToggle" aria-label="Toggle color theme" title="Toggle light/dark theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="alert-banner" id="errorBanner" role="alert" hidden>
+      <span id="errorMessage"></span>
+      <button type="button" class="alert-dismiss" id="errorDismiss" aria-label="Dismiss error">×</button>
+    </div>
+
+    <nav class="mode-tabs" role="tablist" aria-label="Analysis mode">
+      <button type="button" class="mode-tab is-active" role="tab" id="tabSingle" aria-selected="true" aria-controls="panelSingle">
+        Single Text
+      </button>
+      <button type="button" class="mode-tab" role="tab" id="tabBatch" aria-selected="false" aria-controls="panelBatch">
+        Batch Analysis
+      </button>
+    </nav>
+
+    <main>
+      <!-- Single Text Analysis -->
+      <section id="panelSingle" class="tab-panel is-active" role="tabpanel" aria-labelledby="tabSingle">
+        <div class="workspace-grid">
+          <!-- Input Column -->
+          <div class="card input-card">
+            <div class="card-header">
+              <h2>Input Text</h2>
+              <span class="meta-counter" id="inputStats">0 words · 0 chars</span>
+            </div>
+
+            <form id="singleForm" novalidate>
+              <label for="textInput" class="sr-only">Enter a sentence or short paragraph to analyze</label>
+              <textarea
+                id="textInput"
+                name="text"
+                rows="6"
+                maxlength="5000"
+                placeholder="Type or paste a sentence expressing how someone feels… (e.g. &quot;I'm genuinely thrilled that our hard work finally paid off!&quot;)"
+                aria-describedby="inputHint"
+              ></textarea>
+
+              <div class="form-options">
+                <label class="toggle-option" for="normalizeToggle" title="The saved tokenizer stores contractions without apostrophes (e.g. im, dont, cant). Enabling this improves recognition.">
+                  <input type="checkbox" id="normalizeToggle" checked>
+                  <span>Normalize contractions <span class="muted-inline">(I'm → im)</span></span>
+                </label>
+                <span class="shortcut-hint" id="inputHint">Press <kbd>Ctrl</kbd>+<kbd>Enter</kbd> to analyze</span>
+              </div>
+
+              <div class="action-row">
+                <button type="submit" class="btn btn-primary" id="analyzeBtn">
+                  <span class="btn-spinner" aria-hidden="true"></span>
+                  <span class="btn-label">Analyze Emotion</span>
+                </button>
+                <button type="button" class="btn btn-secondary" id="clearBtn">Clear</button>
+              </div>
+            </form>
+
+            <div class="examples-block">
+              <span class="examples-label">Try an example</span>
+              <div class="chip-grid" id="exampleChips"></div>
+            </div>
+          </div>
+
+          <!-- Output Column -->
+          <div class="results-column">
+            <div class="card empty-state" id="emptyState">
+              <div class="empty-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+                  <path d="M8 10h8"></path>
+                  <path d="M8 14h5"></path>
+                </svg>
+              </div>
+              <h2>Ready to analyze</h2>
+              <p>Enter a message on the left or pick an example chip to see the predicted emotion, probability breakdown, and tokenizer view.</p>
+              <div class="emotion-legend" id="emotionLegend"></div>
+            </div>
+
+            <div id="resultStack" class="result-stack" hidden>
+              <article class="card hero-result" id="heroResult" aria-live="polite">
+                <div class="hero-top">
+                  <div class="hero-identity">
+                    <div class="emotion-badge-icon" id="heroIcon" aria-hidden="true"></div>
+                    <div>
+                      <span class="eyebrow">Predicted Emotion</span>
+                      <h2 class="hero-label" id="heroLabel">—</h2>
+                      <p class="hero-desc" id="heroDesc">—</p>
+                    </div>
+                  </div>
+                  <div class="hero-score">
+                    <span class="confidence-number" id="heroConfidence">0.0%</span>
+                    <span class="certainty-pill" id="heroCertainty">—</span>
+                  </div>
+                </div>
+
+                <div class="hero-meta">
+                  <span id="heroRunnerUp">Runner-up: —</span>
+                  <span class="dot-sep" aria-hidden="true">·</span>
+                  <span id="heroLatency">— ms</span>
+                  <button type="button" class="btn-inline" id="copyResultBtn">Copy JSON</button>
+                </div>
+              </article>
+
+              <article class="card probs-card">
+                <div class="card-header">
+                  <h2>Probability Distribution</h2>
+                  <button type="button" class="btn-inline" id="sortToggleBtn" data-sort="desc">Sort: Highest first</button>
+                </div>
+                <div class="probs-list" id="probsList"></div>
+              </article>
+
+              <article class="card tokens-card">
+                <div class="card-header">
+                  <h2>Tokenizer View</h2>
+                  <span class="meta-counter" id="tokenSummary">—</span>
+                </div>
+                <div class="seq-meter" aria-label="Sequence length usage">
+                  <div class="seq-meter-track">
+                    <div class="seq-meter-fill" id="seqMeterFill"></div>
+                  </div>
+                  <div class="seq-meter-labels">
+                    <span id="seqUsedLabel">0 / 50 slots used</span>
+                    <span id="seqCoverageLabel">0% in vocabulary</span>
+                  </div>
+                </div>
+                <div class="token-pills" id="tokenPills"></div>
+                <div class="token-legend">
+                  <span><i class="legend-swatch swatch-known"></i>In top-10k vocab</span>
+                  <span><i class="legend-swatch swatch-oov"></i>Mapped to &lt;unk&gt;</span>
+                  <span><i class="legend-swatch swatch-trunc"></i>Truncated (&gt;50)</span>
+                </div>
+              </article>
+            </div>
+          </div>
+        </div>
+
+        <!-- History -->
+        <section class="card history-card" aria-label="Recent predictions">
+          <div class="card-header">
+            <h2>Recent History</h2>
+            <button type="button" class="btn-inline" id="clearHistoryBtn" hidden>Clear history</button>
+          </div>
+          <p class="history-empty" id="historyEmpty">Your analyzed sentences will appear here (stored locally in your browser).</p>
+          <ul class="history-list" id="historyList"></ul>
+        </section>
+      </section>
+
+      <!-- Batch Analysis -->
+      <section id="panelBatch" class="tab-panel" role="tabpanel" aria-labelledby="tabBatch" hidden>
+        <div class="card batch-input-card">
+          <div class="card-header">
+            <div>
+              <h2>Batch Input</h2>
+              <p class="card-subtitle">Enter one sentence per line (up to 100 lines), or import a <code>.txt</code> / <code>.csv</code> file.</p>
+            </div>
+            <div class="batch-header-actions">
+              <label class="btn btn-secondary file-label" for="batchFileInput">
+                Import File
+                <input type="file" id="batchFileInput" accept=".txt,.csv" hidden>
+              </label>
+              <button type="button" class="btn btn-secondary" id="loadSampleBatchBtn">Load Sample</button>
+            </div>
+          </div>
+
+          <textarea
+            id="batchInput"
+            rows="6"
+            placeholder="I finally got the promotion I worked so hard for!&#10;I feel lonely and drained after everything that happened.&#10;Wait, you actually planned this whole trip in secret?"
+          ></textarea>
+
+          <div class="action-row batch-actions">
+            <button type="button" class="btn btn-primary" id="runBatchBtn">
+              <span class="btn-spinner" aria-hidden="true"></span>
+              <span class="btn-label">Analyze Batch</span>
+            </button>
+            <button type="button" class="btn btn-secondary" id="clearBatchBtn">Clear</button>
+            <span class="meta-counter push-right" id="batchLineCount">0 lines ready</span>
+          </div>
+        </div>
+
+        <div id="batchResults" class="batch-results" hidden>
+          <div class="kpi-grid">
+            <div class="card kpi-card">
+              <span class="eyebrow">Texts Analyzed</span>
+              <strong class="kpi-value" id="kpiTotal">0</strong>
+            </div>
+            <div class="card kpi-card">
+              <span class="eyebrow">Dominant Emotion</span>
+              <strong class="kpi-value" id="kpiDominant">—</strong>
+            </div>
+            <div class="card kpi-card">
+              <span class="eyebrow">Avg. Confidence</span>
+              <strong class="kpi-value" id="kpiConfidence">0%</strong>
+            </div>
+            <div class="card kpi-card">
+              <span class="eyebrow">Batch Latency</span>
+              <strong class="kpi-value" id="kpiLatency">0 ms</strong>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Distribution Across Batch</h2>
+            </div>
+            <div class="batch-dist" id="batchDistribution"></div>
+          </div>
+
+          <div class="card table-card">
+            <div class="card-header">
+              <h2>Predictions Table</h2>
+              <button type="button" class="btn btn-secondary" id="exportCsvBtn">Export CSV</button>
+            </div>
+            <div class="table-wrap">
+              <table class="results-table">
+                <thead>
+                  <tr>
+                    <th scope="col">#</th>
+                    <th scope="col">Text</th>
+                    <th scope="col">Emotion</th>
+                    <th scope="col">Confidence</th>
+                    <th scope="col">Runner-up</th>
+                  </tr>
+                </thead>
+                <tbody id="batchTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Model Info Dialog -->
+  <dialog id="modelDialog" class="model-dialog" aria-labelledby="modelDialogTitle">
+    <div class="dialog-header">
+      <div>
+        <h2 id="modelDialogTitle">Model Architecture &amp; Metadata</h2>
+        <p class="card-subtitle">Inspected directly from <code>BiGRU_Model.keras</code> and <code>tokenizer.pkl</code></p>
+      </div>
+      <button type="button" class="icon-btn" id="closeDialogBtn" aria-label="Close dialog">×</button>
+    </div>
+    <div class="dialog-body" id="modelDialogBody">
+      <p class="muted-inline">Loading model details…</p>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
