@@ -1,19 +1,14 @@
-"""FastAPI backend for the Emotion Predictor web UI."""
+"""FastAPI backend for the Emotion Predictor web UI (lightweight NumPy inference)."""
 
 from __future__ import annotations
 
 import json
 import os
-import pickle
 import re
 import time
-import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-
-# Quiet TensorFlow startup noise before importing Keras/TF
-os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
@@ -22,8 +17,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 BASE_DIR = Path(__file__).resolve().parent
-MODEL_PATH = BASE_DIR / "BiGRU_Model.keras"
-TOKENIZER_PATH = BASE_DIR / "tokenizer.pkl"
+WEIGHTS_PATH = BASE_DIR / "model_weights.npz"
+METADATA_PATH = BASE_DIR / "model_metadata.json"
+TOKENIZER_PATH = BASE_DIR / "tokenizer.json"
 STATIC_DIR = BASE_DIR / "static"
 
 MAX_SEQUENCE_LENGTH = 50
@@ -45,74 +41,132 @@ EMOTION_CLASSES: list[dict[str, Any]] = [
 APOSTROPHE_RE = re.compile(r"['’‘`]")
 
 
-def _ensure_keras_home() -> None:
-    """Use a writable fallback KERAS_HOME only if the default path is unavailable."""
-    if os.environ.get("KERAS_HOME"):
-        return
-    default_home = Path.home() / ".keras"
-    config_file = default_home / "keras.json"
-    try:
-        if config_file.exists():
-            with config_file.open("r", encoding="utf-8"):
-                pass
-        else:
-            default_home.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        fallback = BASE_DIR / ".keras_cache"
-        fallback.mkdir(parents=True, exist_ok=True)
-        os.environ["KERAS_HOME"] = str(fallback)
+def _text_to_word_sequence(
+    input_text: str,
+    filters: str,
+    lower: bool = True,
+    split: str = " ",
+) -> list[str]:
+    """Match keras.src.legacy.preprocessing.text.text_to_word_sequence exactly."""
+    if lower:
+        input_text = input_text.lower()
+    translate_map = str.maketrans({c: split for c in filters})
+    input_text = input_text.translate(translate_map)
+    return [tok for tok in input_text.split(split) if tok]
 
 
-def _read_keras_archive_info(model_path: Path) -> dict[str, Any]:
-    """Extract architecture and metadata straight from the .keras archive."""
-    info: dict[str, Any] = {"keras_version": None, "date_saved": None, "layers": [], "compile_config": {}}
-    with zipfile.ZipFile(model_path, "r") as zf:
-        if "metadata.json" in zf.namelist():
-            meta = json.loads(zf.read("metadata.json").decode("utf-8"))
-            info["keras_version"] = meta.get("keras_version")
-            info["date_saved"] = meta.get("date_saved")
-        if "config.json" in zf.namelist():
-            cfg = json.loads(zf.read("config.json").decode("utf-8"))
-            info["model_class"] = cfg.get("class_name")
-            info["compile_config"] = cfg.get("compile_config") or {}
-            layers_summary = []
-            for layer in cfg.get("config", {}).get("layers", []):
-                cls_name = layer.get("class_name", "Unknown")
-                lc = layer.get("config", {})
-                detail = ""
-                if cls_name == "InputLayer":
-                    detail = f"Shape: {lc.get('batch_shape')}"
-                elif cls_name == "Embedding":
-                    detail = (
-                        f"Vocab: {lc.get('input_dim'):,} | Dim: {lc.get('output_dim')} | "
-                        f"Mask zero: {lc.get('mask_zero')}"
-                    )
-                elif cls_name == "Bidirectional":
-                    inner = lc.get("layer", {})
-                    ic = inner.get("config", {})
-                    detail = (
-                        f"{inner.get('class_name')}({ic.get('units')}) · "
-                        f"merge={lc.get('merge_mode')} · return_seq={ic.get('return_sequences')}"
-                    )
-                elif cls_name == "Dropout":
-                    detail = f"Rate: {lc.get('rate')}"
-                elif cls_name == "Dense":
-                    detail = f"Units: {lc.get('units')} · Activation: {lc.get('activation')}"
-                layers_summary.append(
-                    {
-                        "type": cls_name,
-                        "name": lc.get("name", ""),
-                        "detail": detail,
-                    }
-                )
-            info["layers"] = layers_summary
-    return info
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    x = np.clip(x, -60.0, 60.0)
+    return 1.0 / (1.0 + np.exp(-x))
+
+
+def _gru_layer(
+    x: np.ndarray,
+    kernel: np.ndarray,
+    recurrent_kernel: np.ndarray,
+    bias: np.ndarray,
+    *,
+    return_sequences: bool,
+    go_backwards: bool,
+) -> np.ndarray:
+    """Keras GRU(reset_after=True, activation='tanh', recurrent_activation='sigmoid')."""
+    batch_size, seq_len, _ = x.shape
+    units = recurrent_kernel.shape[0]
+    if go_backwards:
+        x = x[:, ::-1, :]
+
+    b_in = bias[0]
+    b_rec = bias[1]
+
+    x_proj = x @ kernel + b_in
+    x_z = x_proj[:, :, :units]
+    x_r = x_proj[:, :, units : 2 * units]
+    x_h = x_proj[:, :, 2 * units :]
+
+    h = np.zeros((batch_size, units), dtype=np.float32)
+    outputs = np.empty((batch_size, seq_len, units), dtype=np.float32) if return_sequences else None
+
+    for t in range(seq_len):
+        rec_proj = h @ recurrent_kernel + b_rec
+        z = _sigmoid(x_z[:, t, :] + rec_proj[:, :units])
+        r = _sigmoid(x_r[:, t, :] + rec_proj[:, units : 2 * units])
+        hh = np.tanh(x_h[:, t, :] + r * rec_proj[:, 2 * units :])
+        h = z * h + (1.0 - z) * hh
+        if return_sequences:
+            outputs[:, t, :] = h
+
+    if return_sequences:
+        assert outputs is not None
+        return outputs
+    return h
+
+
+def _pad_sequences_post(sequences: list[list[int]], maxlen: int) -> np.ndarray:
+    padded = np.zeros((len(sequences), maxlen), dtype=np.int32)
+    for idx, seq in enumerate(sequences):
+        if seq:
+            clipped = seq[:maxlen]
+            padded[idx, : len(clipped)] = clipped
+    return padded
+
+
+class NumPyBiGRUPredictor:
+    """Zero-TensorFlow forward pass matching BiGRU_Model.keras."""
+
+    def __init__(self, weights_path: Path) -> None:
+        with np.load(weights_path) as data:
+            self.weights = {k: np.asarray(data[k], dtype=np.float32) for k in data.files}
+
+    def predict(self, padded_ids: np.ndarray) -> np.ndarray:
+        x = self.weights["embedding"][padded_ids]
+
+        fwd1 = _gru_layer(
+            x,
+            self.weights["bigru1_fwd_kernel"],
+            self.weights["bigru1_fwd_recurrent"],
+            self.weights["bigru1_fwd_bias"],
+            return_sequences=True,
+            go_backwards=False,
+        )
+        bwd1 = _gru_layer(
+            x,
+            self.weights["bigru1_bwd_kernel"],
+            self.weights["bigru1_bwd_recurrent"],
+            self.weights["bigru1_bwd_bias"],
+            return_sequences=True,
+            go_backwards=True,
+        )[:, ::-1, :]
+        h1 = np.concatenate([fwd1, bwd1], axis=-1)
+
+        fwd2 = _gru_layer(
+            h1,
+            self.weights["bigru2_fwd_kernel"],
+            self.weights["bigru2_fwd_recurrent"],
+            self.weights["bigru2_fwd_bias"],
+            return_sequences=False,
+            go_backwards=False,
+        )
+        bwd2 = _gru_layer(
+            h1,
+            self.weights["bigru2_bwd_kernel"],
+            self.weights["bigru2_bwd_recurrent"],
+            self.weights["bigru2_bwd_bias"],
+            return_sequences=False,
+            go_backwards=True,
+        )
+        h2 = np.concatenate([fwd2, bwd2], axis=-1)
+
+        logits = h2 @ self.weights["dense_kernel"] + self.weights["dense_bias"]
+        shifted = logits - np.max(logits, axis=-1, keepdims=True)
+        exp = np.exp(shifted)
+        return exp / np.sum(exp, axis=-1, keepdims=True)
 
 
 class PredictorState:
     def __init__(self) -> None:
-        self.model: Any = None
-        self.tokenizer: Any = None
+        self.model: NumPyBiGRUPredictor | None = None
+        self.tokenizer: dict[str, Any] = {}
+        self.word_index: dict[str, int] = {}
         self.model_info: dict[str, Any] = {}
         self.oov_index: int = 1
         self.num_words: int = 10000
@@ -121,51 +175,46 @@ class PredictorState:
 
     def load(self) -> None:
         try:
-            _ensure_keras_home()
-            if not MODEL_PATH.exists():
-                raise FileNotFoundError(f"Model file not found: {MODEL_PATH}")
-            if not TOKENIZER_PATH.exists():
-                raise FileNotFoundError(f"Tokenizer file not found: {TOKENIZER_PATH}")
+            for path in (WEIGHTS_PATH, METADATA_PATH, TOKENIZER_PATH):
+                if not path.exists():
+                    raise FileNotFoundError(f"Required artifact not found: {path}")
 
-            archive_info = _read_keras_archive_info(MODEL_PATH)
+            meta = json.loads(METADATA_PATH.read_text(encoding="utf-8"))
+            self.tokenizer = json.loads(TOKENIZER_PATH.read_text(encoding="utf-8"))
+            self.word_index = self.tokenizer["word_index"]
+            self.num_words = int(self.tokenizer.get("num_words") or (len(self.word_index) + 1))
+            oov_tok = self.tokenizer.get("oov_token")
+            self.oov_index = int(self.word_index.get(oov_tok, 1)) if oov_tok else 1
 
-            import keras  # noqa: PLC0415
-
-            with TOKENIZER_PATH.open("rb") as f:
-                self.tokenizer = pickle.load(f)
-
-            self.model = keras.models.load_model(str(MODEL_PATH), compile=False)
-
-            self.num_words = int(getattr(self.tokenizer, "num_words", None) or (len(self.tokenizer.word_index) + 1))
-            oov_tok = getattr(self.tokenizer, "oov_token", None)
-            self.oov_index = int(self.tokenizer.word_index.get(oov_tok, 1)) if oov_tok else 1
+            self.model = NumPyBiGRUPredictor(WEIGHTS_PATH)
 
             self.model_info = {
-                "model_file": MODEL_PATH.name,
-                "model_size_mb": round(MODEL_PATH.stat().st_size / (1024 * 1024), 2),
+                "model_file": WEIGHTS_PATH.name,
+                "model_size_mb": round(WEIGHTS_PATH.stat().st_size / (1024 * 1024), 2),
                 "tokenizer_file": TOKENIZER_PATH.name,
                 "tokenizer_size_kb": round(TOKENIZER_PATH.stat().st_size / 1024, 1),
-                "keras_version": archive_info.get("keras_version"),
-                "date_saved": archive_info.get("date_saved"),
-                "model_class": archive_info.get("model_class"),
-                "total_params": int(self.model.count_params()),
-                "input_shape": [None if d is None else int(d) for d in self.model.input_shape],
-                "output_shape": [None if d is None else int(d) for d in self.model.output_shape],
+                "runtime": "NumPy (TensorFlow-free inference)",
+                "keras_version": meta.get("keras_version"),
+                "date_saved": meta.get("date_saved"),
+                "model_class": meta.get("model_class"),
+                "total_params": int(meta.get("total_params", 0)),
+                "input_shape": [None, MAX_SEQUENCE_LENGTH],
+                "output_shape": [None, len(EMOTION_CLASSES)],
                 "max_sequence_length": MAX_SEQUENCE_LENGTH,
                 "padding": PADDING_MODE,
                 "truncating": TRUNCATING_MODE,
-                "compile_loss": (archive_info.get("compile_config") or {}).get("loss"),
-                "compile_metrics": (archive_info.get("compile_config") or {}).get("metrics"),
-                "layers": archive_info.get("layers", []),
+                "compile_loss": meta.get("compile_loss"),
+                "compile_metrics": meta.get("compile_metrics"),
+                "layers": meta.get("layers", []),
                 "tokenizer": {
-                    "class": type(self.tokenizer).__name__,
-                    "document_count": int(getattr(self.tokenizer, "document_count", 0)),
-                    "total_vocab_size": len(self.tokenizer.word_index),
+                    "class": self.tokenizer.get("class", "Tokenizer"),
+                    "document_count": int(self.tokenizer.get("document_count", 0)),
+                    "total_vocab_size": len(self.word_index),
                     "effective_vocab_size": self.num_words,
                     "oov_token": oov_tok,
-                    "lower": bool(getattr(self.tokenizer, "lower", True)),
-                    "filters": getattr(self.tokenizer, "filters", ""),
-                    "split": getattr(self.tokenizer, "split", " "),
+                    "lower": bool(self.tokenizer.get("lower", True)),
+                    "filters": self.tokenizer.get("filters", ""),
+                    "split": self.tokenizer.get("split", " "),
                 },
                 "classes": EMOTION_CLASSES,
                 "label_note": (
@@ -175,9 +224,8 @@ class PredictorState:
                 ),
             }
 
-            # Warm up once so the first user prediction is snappy
-            dummy = np.zeros((1, MAX_SEQUENCE_LENGTH), dtype=np.int32)
-            self.model.predict(dummy, verbose=0)
+            # Warm up once
+            self.model.predict(np.zeros((1, MAX_SEQUENCE_LENGTH), dtype=np.int32))
             self.ready = True
             self.load_error = None
         except Exception as exc:  # pragma: no cover - surfaced via /api/health
@@ -192,24 +240,20 @@ class PredictorState:
         return cleaned
 
     def tokenize_with_breakdown(self, cleaned_text: str) -> tuple[list[int], dict[str, Any]]:
-        """Tokenize text and return sequence IDs plus UI inspection metadata."""
-        from keras.src.legacy.preprocessing.text import text_to_word_sequence  # noqa: PLC0415
-
-        raw_words = text_to_word_sequence(
+        raw_words = _text_to_word_sequence(
             cleaned_text,
-            filters=self.tokenizer.filters,
-            lower=self.tokenizer.lower,
-            split=self.tokenizer.split,
+            filters=self.tokenizer.get("filters", ""),
+            lower=bool(self.tokenizer.get("lower", True)),
+            split=self.tokenizer.get("split", " "),
         )
 
-        word_index: dict[str, int] = self.tokenizer.word_index
         sequence: list[int] = []
         tokens_info: list[dict[str, Any]] = []
         known_count = 0
         oov_count = 0
 
         for idx, word in enumerate(raw_words):
-            raw_id = word_index.get(word)
+            raw_id = self.word_index.get(word)
             is_known = raw_id is not None and raw_id < self.num_words and raw_id != self.oov_index
             token_id = int(raw_id) if is_known else self.oov_index
             is_truncated = idx >= MAX_SEQUENCE_LENGTH
@@ -253,8 +297,7 @@ class PredictorState:
         return sequence, meta
 
     def predict_batch(self, texts: list[str], normalize_contractions: bool = True) -> dict[str, Any]:
-        from keras.utils import pad_sequences  # noqa: PLC0415
-
+        assert self.model is not None
         start = time.perf_counter()
         cleaned_texts = [self.preprocess_text(t, normalize_contractions) for t in texts]
         sequences = []
@@ -264,14 +307,8 @@ class PredictorState:
             sequences.append(seq)
             token_metas.append(meta)
 
-        padded = pad_sequences(
-            sequences,
-            maxlen=MAX_SEQUENCE_LENGTH,
-            padding=PADDING_MODE,
-            truncating=TRUNCATING_MODE,
-            value=0,
-        )
-        probs_batch = self.model.predict(padded, verbose=0)
+        padded = _pad_sequences_post(sequences, maxlen=MAX_SEQUENCE_LENGTH)
+        probs_batch = self.model.predict(padded)
         elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
 
         results = []
@@ -334,7 +371,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(
     title="Emotion Predictor API",
     version="1.0.0",
-    description="BiGRU 6-class text emotion classifier API backed by Keras.",
+    description="BiGRU 6-class text emotion classifier API backed by lightweight NumPy inference.",
     lifespan=lifespan,
 )
 
