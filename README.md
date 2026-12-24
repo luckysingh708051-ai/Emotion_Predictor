@@ -2,6 +2,14 @@
 
 A fast, interactive web application for **6-class text emotion classification** powered by a trained Keras **Bidirectional GRU (BiGRU)** model, a **FastAPI** backend, and a responsive vanilla HTML/CSS/JS interface.
 
+## Live Demo
+
+- **Web App:** [https://emotion-predictor-mvdj.onrender.com](https://emotion-predictor-mvdj.onrender.com)
+- **API Docs:** [https://emotion-predictor-mvdj.onrender.com/docs](https://emotion-predictor-mvdj.onrender.com/docs)
+- **Health Check:** [https://emotion-predictor-mvdj.onrender.com/api/health](https://emotion-predictor-mvdj.onrender.com/api/health)
+
+> *Hosted on Render's Free tier — if the service has been idle for 15+ minutes, the first load may take ~30–60 seconds to wake up.*
+
 ## Features
 
 - **Single Text Analysis**: Real-time emotion prediction with confidence score, certainty badge (`High` / `Moderate` / `Low`), runner-up margin, and inference latency (`ms`).
